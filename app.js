@@ -1,6 +1,6 @@
-// StreamCord v9.18.1 — Qualidade Máxima Híbrida (NVENC p4 • CQ 21/22 • Blindagem de Resolução)
+// StreamCord v9.18.2 — Anti-Travamento SCTP/WebCodecs + NVENC p3 CQ 23/24 + Auto-Recuperação
 (() => {
-  const APP_VERSION = '9.18.1';
+  const APP_VERSION = '9.18.2';
   const IS_LOCAL_HOST = /^(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])$/i.test(window.location.hostname);
 
   const FALLBACK_STUN_SERVERS = [
@@ -2030,7 +2030,10 @@
 
   function sendNativeGpuFrameToChannel(dc, entry, frameInfo) {
     if (!dc || dc.readyState !== 'open') return;
-    if (dc.bufferedAmount > 1536 * 1024) {
+    // Backpressure inteligente para SCTP: corta deltas cedo (512 KB) antes de engasgar o canal,
+    // mas dá folga maior (1.5 MB) para keyframes para destravar o espectador imediatamente!
+    const maxBuf = frameInfo.isKey ? 1536 * 1024 : 512 * 1024;
+    if (dc.bufferedAmount > maxBuf) {
       entry.gpuAwaitKey = true;
       return;
     }
@@ -2078,14 +2081,14 @@
 
   function buildNativeGpuWsUrl(cfg, resSpec, wsProto, turnEconomy = false) {
     const targetH = cfg.resolution === 'source' ? 0 : (resSpec.heightNum || 1080);
-    // Qualidade Máxima Híbrida:
-    // P2P Direto: até 15-25 Mbps, CQ 21 (qualidade cristalina de estúdio)
-    // TURN Cloudflare: 9.5-16 Mbps, CQ 22 (1080p/2K super limpo sem borrões no Deadlock!)
+    // Equilíbrio ideal entre nitidez (CQ 23/24) e fluidez sem engasgos no SCTP DataChannel:
+    // P2P Direto: 720p 5.5 Mbps | 1080p 8.5 Mbps | 2K 13 Mbps (CQ 23)
+    // TURN Cloudflare: 720p 4.5 Mbps | 1080p 6.5 Mbps | 2K 9.5 Mbps (CQ 24)
     const maxVbrByRes = turnEconomy
-      ? (targetH > 0 && targetH <= 720 ? 6000 : (targetH > 0 && targetH <= 1080 ? 9500 : 16000))
-      : (targetH > 0 && targetH <= 720 ? 8000 : (targetH > 0 && targetH <= 1080 ? 14000 : 25000));
-    const reqBitrate = Math.min(maxVbrByRes, Math.max(turnEconomy ? 6000 : 8000, Number(cfg.bitrateKbps) || maxVbrByRes));
-    const cqParam = turnEconomy ? 22 : 21;
+      ? (targetH > 0 && targetH <= 720 ? 4500 : (targetH > 0 && targetH <= 1080 ? 6500 : 9500))
+      : (targetH > 0 && targetH <= 720 ? 5500 : (targetH > 0 && targetH <= 1080 ? 8500 : 13000));
+    const reqBitrate = Math.min(maxVbrByRes, Math.max(turnEconomy ? 3500 : 4500, Number(cfg.bitrateKbps) || maxVbrByRes));
+    const cqParam = turnEconomy ? 24 : 23;
     const monMatch = String(state.selectedSourceId || '').match(/^monitor:(\d+)$/);
     const winMatch = String(state.selectedSourceId || '').match(/^window:(\d+)$/);
     const monIdx = monMatch ? Number(monMatch[1]) : 0;
@@ -2298,6 +2301,8 @@
     let decoder = null;
     let decoderConfigured = false;
     let awaitingKey = true;
+    let lastDecodedAt = Date.now();
+    let lastRxAt = 0;
     const assemblies = new Map();
     const frameQueue = [];
     let rafId = 0;
@@ -2307,6 +2312,24 @@
     ws.gpuWidth = 0;
     ws.gpuHeight = 0;
     ws.gpuActive = true;
+
+    // Watchdog anti-congelamento: se pacotes continuam chegando mas o VideoDecoder parou de decodificar por > 4s,
+    // reinicia o decoder automaticamente no próximo keyframe (sem precisar fechar e abrir a stream!)
+    const stallWatchdog = setInterval(() => {
+      if (ws.inEntry !== inEntry || dc.readyState === 'closed') {
+        clearInterval(stallWatchdog);
+        return;
+      }
+      const now = Date.now();
+      if (lastRxAt > 0 && (now - lastRxAt) < 3000 && (now - lastDecodedAt) > 4000) {
+        try { if (decoder) decoder.close(); } catch (_) {}
+        decoder = null;
+        decoderConfigured = false;
+        awaitingKey = true;
+        assemblies.clear();
+        lastDecodedAt = now;
+      }
+    }, 1500);
 
     const renderLoop = (now) => {
       if (ws.inEntry !== inEntry) {
@@ -2357,6 +2380,7 @@
           }
           ws.gpuWidth = frame.displayWidth;
           ws.gpuHeight = frame.displayHeight;
+          lastDecodedAt = Date.now();
           if (!ws.webrtcVideoActive) {
             ws.webrtcVideoActive = true;
             setStreamCardStatus(ws, null);
@@ -2428,10 +2452,12 @@
       }
 
       if (!auBytes) return;
+      lastRxAt = Date.now();
       ws.gpuBytesReceived = (ws.gpuBytesReceived || 0) + auBytes.byteLength;
+      if (isKey) assemblies.clear();
 
       if (awaitingKey && !isKey) return;
-      if (!decoderConfigured) {
+      if (!decoderConfigured || !decoder || decoder.state !== 'configured') {
         if (!isKey) return;
         try {
           createDecoder(parseAvcCodecFromAnnexB(auBytes));
@@ -2442,7 +2468,7 @@
 
       try {
         if (decoder && decoder.state === 'configured') {
-          if (decoder.decodeQueueSize > 10 && !isKey) {
+          if (decoder.decodeQueueSize > 8 && !isKey) {
             awaitingKey = true;
             return;
           }
@@ -2454,6 +2480,8 @@
           }));
         }
       } catch (_) {
+        try { if (decoder) decoder.close(); } catch (__) {}
+        decoder = null;
         decoderConfigured = false;
         awaitingKey = true;
       }
@@ -2855,8 +2883,8 @@
         const params = entry.videoSender.getParameters();
         if (!params.encodings?.length) return;
         Object.assign(params.encodings[0], encoding);
-        // Blindagem de Resolução: sempre prioriza nitidez máxima sem nunca borrifar ou rebaixar a tela
-        params.degradationPreference = 'maintain-resolution';
+        // Modo equilibrado: protege a nitidez sem travar o framerate em oscilações de rede
+        params.degradationPreference = 'balanced';
         try {
           await entry.videoSender.setParameters(params);
         } catch (degErr) {
