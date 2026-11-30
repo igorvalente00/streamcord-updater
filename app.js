@@ -1,6 +1,6 @@
-// StreamCord v9.18.2 — Anti-Travamento SCTP/WebCodecs + NVENC p3 CQ 23/24 + Auto-Recuperação
+// StreamCord v9.18.3 — Auto-Recuperação de Stream Congelada (0 FPS) + Watchdog DXGI/SCTP
 (() => {
-  const APP_VERSION = '9.18.2';
+  const APP_VERSION = '9.18.3';
   const IS_LOCAL_HOST = /^(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])$/i.test(window.location.hostname);
 
   const FALLBACK_STUN_SERVERS = [
@@ -2028,15 +2028,23 @@
     return 'avc1.640033';
   }
 
-  function sendNativeGpuFrameToChannel(dc, entry, frameInfo) {
+  function sendNativeGpuFrameToChannel(dc, entry, frameInfo, viewerId = null) {
     if (!dc || dc.readyState !== 'open') return;
     // Backpressure inteligente para SCTP: corta deltas cedo (512 KB) antes de engasgar o canal,
     // mas dá folga maior (1.5 MB) para keyframes para destravar o espectador imediatamente!
     const maxBuf = frameInfo.isKey ? 1536 * 1024 : 512 * 1024;
     if (dc.bufferedAmount > maxBuf) {
       entry.gpuAwaitKey = true;
+      if (!entry.gpuStallSince) {
+        entry.gpuStallSince = Date.now();
+      } else if (viewerId && Date.now() - entry.gpuStallSince > 4500) {
+        // Canal SCTP travou/congestionou de vez por > 4.5s: recria a conexão automaticamente!
+        entry.gpuStallSince = 0;
+        void startScreenOutPcForViewer(viewerId, true, false, null, entry.allowTurn);
+      }
       return;
     }
+    entry.gpuStallSince = 0;
     if (entry.gpuAwaitKey && !frameInfo.isKey) return;
     if (frameInfo.isKey) entry.gpuAwaitKey = false;
 
@@ -2072,9 +2080,9 @@
     }
     state.framesCapturedCount++;
     state.bytesTransferredThisSec += frameInfo.payload.byteLength;
-    for (const entry of state.screenOutPcs.values()) {
+    for (const [viewerId, entry] of state.screenOutPcs.entries()) {
       if (entry && entry.gpuDataChannel && entry.gpuDataChannel.readyState === 'open') {
-        sendNativeGpuFrameToChannel(entry.gpuDataChannel, entry, frameInfo);
+        sendNativeGpuFrameToChannel(entry.gpuDataChannel, entry, frameInfo, viewerId);
       }
     }
   }
@@ -2174,8 +2182,13 @@
         clearTimeout(failTimer);
         state.nativeGpuSwitching = false;
       } else if (state.nativeGpuWs === newWs && state.isStreaming) {
-        stopScreenShare(true);
-        showToast('Captura nativa GPU encerrada.', '⚠️');
+        // Auto-recuperação: se o FFmpeg/ddagrab fechou (ex.: Alt+Tab em jogo DX12), reinicia sem encerrar a live!
+        state.nativeGpuSwitching = false;
+        setTimeout(() => {
+          if (state.isStreaming && state.nativeGpuActive && state.nativeGpuWs === newWs) {
+            switchNativeGpuRouteEconomy(state.nativeGpuTurnEconomy);
+          }
+        }, 400);
       }
     };
   }
@@ -2276,8 +2289,12 @@
           clearTimeout(failTimer);
           resolve(null);
         } else if (state.nativeGpuWs === gpuWs && state.isStreaming) {
-          stopScreenShare(true);
-          showToast('Captura nativa GPU encerrada.', '⚠️');
+          // Auto-recuperação: reinicia a captura GPU automaticamente se o ddagrab travar/reiniciar
+          setTimeout(() => {
+            if (state.isStreaming && state.nativeGpuActive && state.nativeGpuWs === gpuWs) {
+              switchNativeGpuRouteEconomy(state.nativeGpuTurnEconomy);
+            }
+          }, 400);
         }
       };
     });
@@ -4011,13 +4028,34 @@
       if (ws.isMe || !ws.inEntry?.pc) continue;
       if (ws.gpuActive) {
         const rFpsNum = Math.min(60, Math.round((ws.gpuFramesDecoded || 0) / dt));
-        const rMbpsStr = (((ws.gpuBytesReceived || 0) * 8) / dt / 1_000_000).toFixed(1);
+        const rMbpsNum = ((ws.gpuBytesReceived || 0) * 8) / dt / 1_000_000;
+        const rMbpsStr = rMbpsNum.toFixed(1);
         ws.gpuFramesDecoded = 0;
         ws.gpuBytesReceived = 0;
         const rRes = (ws.gpuWidth && ws.gpuHeight) ? `${ws.gpuWidth}×${ws.gpuHeight}` : ws.resBadgeEl.textContent;
         ws.resBadgeEl.textContent = rRes;
         ws.fpsBadgeEl.textContent = `${rFpsNum} FPS`;
         ws.mbpsBadgeEl.textContent = `${rMbpsStr} Mbps`;
+
+        // Auto-recuperação no espectador: se congelar em 0 FPS / 0.0 Mbps por 4s seguidos, reconecta sozinho!
+        if (ws.webrtcVideoActive && rFpsNum === 0 && rMbpsNum < 0.05) {
+          ws._zeroFpsTicks = (ws._zeroFpsTicks || 0) + 1;
+          const sinceLast = Date.now() - (ws._lastAutoReconnectAt || 0);
+          if (ws._zeroFpsTicks >= 4 && sinceLast > 6000) {
+            ws._zeroFpsTicks = 0;
+            ws._lastAutoReconnectAt = Date.now();
+            setStreamCardStatus(ws, '🔄 Stream congelou (0 FPS) — reconectando automaticamente...');
+            publishDirect(ws.streamerId, {
+              type: 'watch-request',
+              channelId: state.currentChannelId,
+              force: true,
+              retry: true,
+            });
+          }
+        } else {
+          ws._zeroFpsTicks = 0;
+        }
+
         if (!firstRemoteStats) {
           firstRemoteStats = {
             res: rRes,
@@ -4041,6 +4079,24 @@
           ws.resBadgeEl.textContent = rRes;
           ws.fpsBadgeEl.textContent = rFps;
           ws.mbpsBadgeEl.textContent = rMbps;
+          // Auto-recuperação também para WebRTC padrão se travar em 0 FPS / 0.0 Mbps por 4s
+          if (ws.webrtcVideoActive && sample.fps !== null && Math.round(sample.fps) === 0 && Number(sample.mbps || 0) < 0.05) {
+            ws._zeroFpsTicks = (ws._zeroFpsTicks || 0) + 1;
+            const sinceLast = Date.now() - (ws._lastAutoReconnectAt || 0);
+            if (ws._zeroFpsTicks >= 4 && sinceLast > 6000) {
+              ws._zeroFpsTicks = 0;
+              ws._lastAutoReconnectAt = Date.now();
+              setStreamCardStatus(ws, '🔄 Stream congelou (0 FPS) — reconectando automaticamente...');
+              publishDirect(ws.streamerId, {
+                type: 'watch-request',
+                channelId: state.currentChannelId,
+                force: true,
+                retry: true,
+              });
+            }
+          } else if (sample.fps !== null && sample.fps > 0) {
+            ws._zeroFpsTicks = 0;
+          }
           let rRoute = '';
           let isRelayPair = false;
           let pairProto = 'udp';
