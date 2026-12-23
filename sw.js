@@ -1,4 +1,4 @@
-const CACHE_NAME = 'streamcord-v9.17.2';
+const CACHE_NAME = 'streamcord-v9.18.4';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

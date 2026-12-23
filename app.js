@@ -1,6 +1,6 @@
-// StreamCord v9.18.3 — Auto-Recuperação de Stream Congelada (0 FPS) + Watchdog DXGI/SCTP
+// StreamCord v9.18.4 — Botão Tela Cheia Mobile Corrigido + Fullscreen Fallback iOS/Android
 (() => {
-  const APP_VERSION = '9.18.3';
+  const APP_VERSION = '9.18.4';
   const IS_LOCAL_HOST = /^(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])$/i.test(window.location.hostname);
 
   const FALLBACK_STUN_SERVERS = [
@@ -3367,12 +3367,38 @@
       if (zTxt) zTxt.textContent = ws.zoomLevel > 1 ? `Zoom ${ws.zoomLevel}x` : 'Zoom';
     };
     card.querySelector('.btn-card-fit').onclick = () => ws.videoEl.classList.toggle('fit-cover');
-    card.querySelector('.btn-card-full').onclick = () => {
-      if (!document.fullscreenElement) {
-        if (card.requestFullscreen) card.requestFullscreen().catch(() => {});
-        else if (ws.videoEl.webkitEnterFullscreen) ws.videoEl.webkitEnterFullscreen();
+    card.querySelector('.btn-card-full').onclick = (ev) => {
+      ev.stopPropagation();
+      const btnFull = card.querySelector('.btn-card-full');
+      const isFallbackFs = card.classList.contains('is-fullscreen-fallback');
+      if (document.fullscreenElement || isFallbackFs) {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        }
+        card.classList.remove('is-fullscreen-fallback');
+        if (btnFull) btnFull.classList.remove('is-active');
+        try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (_) {}
       } else {
-        document.exitFullscreen().catch(() => {});
+        const enterFallback = () => {
+          card.classList.add('is-fullscreen-fallback');
+          if (btnFull) btnFull.classList.add('is-active');
+        };
+        if (card.requestFullscreen) {
+          card.requestFullscreen()
+            .then(() => {
+              try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(() => {}); } catch (_) {}
+            })
+            .catch(() => {
+              if (!ws.gpuActive && ws.videoEl && ws.videoEl.webkitEnterFullscreen) {
+                try { ws.videoEl.webkitEnterFullscreen(); return; } catch (_) {}
+              }
+              enterFallback();
+            });
+        } else if (!ws.gpuActive && ws.videoEl && ws.videoEl.webkitEnterFullscreen) {
+          try { ws.videoEl.webkitEnterFullscreen(); } catch (_) { enterFallback(); }
+        } else {
+          enterFallback();
+        }
       }
     };
     card.querySelector('.btn-card-pip').onclick = async () => {

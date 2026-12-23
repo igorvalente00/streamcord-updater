@@ -1525,13 +1525,16 @@ input:focus-visible,
 }
 
 .stream-card.is-fullscreen-fallback {
-  position: fixed;
-  inset: 14px;
-  z-index: 80;
-  aspect-ratio: auto;
-  max-height: none;
-  border-color: var(--accent-border);
-  box-shadow: var(--shadow-modal);
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  z-index: 9999 !important;
+  aspect-ratio: auto !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border: none !important;
+  box-shadow: none !important;
 }
 
 .stream-media-wrap {
@@ -2878,15 +2881,39 @@ input:focus-visible,
   .stream-card {
     min-height: 210px;
   }
-  .stream-card-header {
-    padding: 8px 10px;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .stream-controls-bar {
-    flex-wrap: wrap;
-    gap: 6px;
+  .stream-overlay-top {
     padding: 6px 8px;
+    flex-wrap: wrap;
+    gap: 4px;
+    z-index: 12;
+  }
+  .stream-overlay-bottom {
+    padding: 6px 8px;
+    flex-wrap: wrap;
+    gap: 6px;
+    z-index: 14;
+    opacity: 1;
+  }
+  .stream-controls-left {
+    flex-shrink: 0;
+  }
+  .stream-controls-right {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .stream-controls-right .overlay-ctrl-btn {
+    height: 32px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .stream-controls-right .btn-card-full {
+    background-color: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+    flex-shrink: 0;
   }
   .participants-grid {
     grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
@@ -3016,13 +3043,24 @@ input:focus-visible,
   }
   .mobile-unmute-banner {
     width: calc(100% - 24px);
+    top: 10px;
+    bottom: auto;
     text-align: center;
     font-size: 13px;
-    padding: 12px 14px;
+    padding: 10px 14px;
+    z-index: 25;
   }
 }
 
 @media (max-width: 540px) {
+  .stream-volume-group .volume-slider,
+  .stream-volume-group .volume-value,
+  .stream-controls-right .btn-card-pip {
+    display: none;
+  }
+  .stream-volume-group {
+    padding: 2px;
+  }
   #btn-open-lobby,
   #btn-studio-theme-popover,
   #btn-invite-modal {
