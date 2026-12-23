@@ -1,6 +1,6 @@
-// StreamCord v9.18.4 — Botão Tela Cheia Mobile Corrigido + Fullscreen Fallback iOS/Android
+// StreamCord v9.18.5 — Screen Wake Lock Mobile (Tela Nunca Apaga Assistindo)
 (() => {
-  const APP_VERSION = '9.18.4';
+  const APP_VERSION = '9.18.5';
   const IS_LOCAL_HOST = /^(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])$/i.test(window.location.hostname);
 
   const FALLBACK_STUN_SERVERS = [
@@ -3499,6 +3499,7 @@
       triggerTurnQuotaLockScreen(turnQuotaState);
       return;
     }
+    void syncScreenWakeLock();
     if (streamerId === state.clientId) {
       openSelfPreviewCard();
       setMobileTab('stage');
@@ -3584,8 +3585,54 @@
     renderStageParticipants();
     refreshStreamViewerBadges();
     if (streamerId !== state.clientId) announcePresence(false);
+    void syncScreenWakeLock();
     maybeTriggerAutoUpdate();
   }
+
+  // =========================================================================
+  // SCREEN WAKE LOCK (Mantém a tela do celular acesa enquanto assiste/transmite)
+  // =========================================================================
+  let screenWakeLockSentinel = null;
+  let screenWakeLockRequesting = false;
+
+  async function syncScreenWakeLock() {
+    const shouldKeepAwake = state.watchedStreams.size > 0 || state.isStreaming;
+    if (!shouldKeepAwake) {
+      if (screenWakeLockSentinel) {
+        const s = screenWakeLockSentinel;
+        screenWakeLockSentinel = null;
+        try { await s.release(); } catch (_) {}
+      }
+      return;
+    }
+    if (document.visibilityState !== 'visible') return;
+    if (screenWakeLockSentinel || screenWakeLockRequesting) return;
+    if (!('wakeLock' in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+    screenWakeLockRequesting = true;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (state.watchedStreams.size === 0 && !state.isStreaming) {
+        try { await sentinel.release(); } catch (_) {}
+      } else {
+        screenWakeLockSentinel = sentinel;
+        sentinel.addEventListener('release', () => {
+          if (screenWakeLockSentinel === sentinel) {
+            screenWakeLockSentinel = null;
+          }
+        });
+      }
+    } catch (_) {
+      // Alguns navegadores só permitem após gesto do usuário; será tentado novamente no próximo toque/visibilidade
+    } finally {
+      screenWakeLockRequesting = false;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      void syncScreenWakeLock();
+    }
+  });
 
   function closeAllWatchedStreams() {
     for (const sid of [...state.watchedStreams.keys()]) {
@@ -3613,6 +3660,7 @@
     'pointerdown',
     () => {
       state.hasUserInteracted = true;
+      void syncScreenWakeLock();
       unlockPendingRemoteAudio();
     },
     { passive: true }
